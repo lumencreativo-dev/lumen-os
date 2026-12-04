@@ -111,11 +111,25 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
     // ── Save Indicator & UI state ──
     const [savingCount, setSavingCount] = useState(0);
     const [saveSuccess, setSaveSuccess] = useState(false);
+    const [realtimeConnected, setRealtimeConnected] = useState(false);
     const [newClientName, setNewClientName] = useState('');
     const [copied, setCopied] = useState(false);
     const [toast, setToast] = useState<string | null>(null);
 
     const fileInputRef = useRef<HTMLInputElement>(null);
+    const senderTabId = useRef<string>(uid('tab'));
+    const realtimeChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
+    const localMutationTsRef = useRef<Map<string, number>>(new Map());
+
+    const markLocalMutation = (id: string) => {
+        localMutationTsRef.current.set(id, Date.now());
+    };
+
+    const wasRecentlyMutatedLocally = (id?: string) => {
+        if (!id) return false;
+        const ts = localMutationTsRef.current.get(id);
+        return ts !== undefined && Date.now() - ts < 1500;
+    };
 
     const showToast = (msg: string) => {
         setToast(msg);
@@ -208,6 +222,168 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
             setLoading(false);
         })();
     }, [fixedClientId]);
+
+    // ── Live Collaboration Sync (Supabase Realtime: Broadcast + Postgres Changes + Tab Focus) ──
+    const applySyncEvent = useCallback((table: string, action: 'INSERT' | 'UPDATE' | 'DELETE', payload: any) => {
+        if (!payload) return;
+
+        const upsertById = <T extends { id: string }>(prev: T[], record: T): T[] => {
+            const exists = prev.some(x => x.id === record.id);
+            return exists ? prev.map(x => x.id === record.id ? { ...x, ...record } : x) : [...prev, record];
+        };
+
+        switch (table) {
+            case 'PlannerClient':
+                if (action === 'INSERT' || action === 'UPDATE') setClients(prev => upsertById(prev, payload));
+                if (action === 'DELETE') {
+                    setClients(prev => prev.filter(c => c.id !== payload.id));
+                    setItems(prev => prev.filter(i => i.client_id !== payload.id));
+                    setRules(prev => prev.filter(r => r.client_id !== payload.id));
+                    setTasks(prev => prev.filter(t => t.client_id !== payload.id));
+                    setMilestones(prev => prev.filter(ms => ms.client_id !== payload.id));
+                }
+                break;
+
+            case 'PlannerItem':
+                if (action === 'INSERT' || action === 'UPDATE') {
+                    setItems(prev => upsertById(prev, payload));
+                }
+                if (action === 'DELETE') {
+                    setItems(prev => prev.filter(i => i.id !== payload.id));
+                    setFichaItem(prev => (prev && prev.id === payload.id ? null : prev));
+                }
+                break;
+
+            case 'PlannerRule':
+                if (action === 'INSERT' || action === 'UPDATE') {
+                    setRules(prev => upsertById(prev, payload));
+                }
+                if (action === 'DELETE') {
+                    setRules(prev => prev.filter(r => r.id !== payload.id));
+                    setFichaItem(prev => (prev && prev.ruleId === payload.id ? null : prev));
+                }
+                break;
+
+            case 'PlannerTask':
+                if (action === 'INSERT' || action === 'UPDATE') setTasks(prev => upsertById(prev, payload));
+                if (action === 'DELETE') setTasks(prev => prev.filter(t => t.id !== payload.id));
+                break;
+
+            case 'PlannerMilestone':
+                if (action === 'INSERT' || action === 'UPDATE') setMilestones(prev => upsertById(prev, payload));
+                if (action === 'DELETE') setMilestones(prev => prev.filter(ms => ms.id !== payload.id));
+                break;
+
+            case 'PlannerLead':
+                if (action === 'INSERT' || action === 'UPDATE') setLeads(prev => upsertById(prev, payload));
+                if (action === 'DELETE') setLeads(prev => prev.filter(l => l.id !== payload.id));
+                break;
+
+            case 'PlannerMetric':
+                if (action === 'INSERT' || action === 'UPDATE') setMetrics(prev => upsertById(prev, payload));
+                if (action === 'DELETE') setMetrics(prev => prev.filter(m => m.id !== payload.id));
+                break;
+        }
+    }, []);
+
+    const broadcastSync = useCallback((table: string, action: 'INSERT' | 'UPDATE' | 'DELETE', payload: any) => {
+        if (payload?.id) markLocalMutation(payload.id);
+        const ch = realtimeChannelRef.current;
+        if (!ch) return;
+        ch.send({
+            type: 'broadcast',
+            event: 'planner-sync',
+            payload: {
+                sender: senderTabId.current,
+                table,
+                action,
+                payload,
+            },
+        }).catch(() => {});
+    }, []);
+
+    const syncFromSupabase = useCallback(async () => {
+        try {
+            const [c, i, r, t, ms] = await Promise.all([
+                supabase.from('PlannerClient').select('*').order('created_at'),
+                supabase.from('PlannerItem').select('*').order('created_at'),
+                supabase.from('PlannerRule').select('*'),
+                supabase.from('PlannerTask').select('*').order('created_at'),
+                supabase.from('PlannerMilestone').select('*'),
+            ]);
+            if (c.data) setClients(c.data);
+            if (i.data) setItems(i.data);
+            if (r.data) setRules(r.data);
+            if (t.data) setTasks(t.data);
+            if (ms.data) setMilestones(ms.data);
+        } catch {
+            // Silent catch for background sync
+        }
+    }, [supabase]);
+
+    useEffect(() => {
+        const channel = supabase
+            .channel('lumen-suite-live', {
+                config: { broadcast: { self: false } }
+            })
+            .on('broadcast', { event: 'planner-sync' }, ({ payload }) => {
+                if (!payload || payload.sender === senderTabId.current) return;
+                applySyncEvent(payload.table, payload.action, payload.payload);
+            })
+            .on(
+                'postgres_changes',
+                { event: '*', schema: 'public' },
+                (pgPayload: any) => {
+                    const table = pgPayload.table;
+                    const eventType = pgPayload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
+                    const record = eventType === 'DELETE' ? pgPayload.old : pgPayload.new;
+                    if (!record) return;
+                    if (eventType === 'UPDATE' && wasRecentlyMutatedLocally(record.id)) return;
+                    applySyncEvent(table, eventType, record);
+                }
+            )
+            .subscribe((status) => {
+                setRealtimeConnected(status === 'SUBSCRIBED');
+            });
+
+        realtimeChannelRef.current = channel;
+
+        const handleVisibility = () => {
+            if (document.visibilityState === 'visible') {
+                syncFromSupabase();
+            }
+        };
+        document.addEventListener('visibilitychange', handleVisibility);
+
+        return () => {
+            document.removeEventListener('visibilitychange', handleVisibility);
+            realtimeChannelRef.current = null;
+            supabase.removeChannel(channel);
+        };
+    }, [supabase, applySyncEvent, syncFromSupabase]);
+
+    // Keep open FichaView in sync with live updates from other users
+    useEffect(() => {
+        if (!fichaItem) return;
+        if (fichaItem.rule && fichaItem.ruleId) {
+            const latestRule = rules.find(r => r.id === fichaItem.ruleId);
+            if (latestRule) {
+                setFichaItem(prev => {
+                    if (!prev || prev.ruleId !== latestRule.id) return prev;
+                    const merged = { ...latestRule, id: prev.id, date: prev.date, rule: true, ruleId: latestRule.id };
+                    return JSON.stringify(prev) === JSON.stringify(merged) ? prev : merged;
+                });
+            }
+        } else {
+            const latestItem = items.find(i => i.id === fichaItem.id);
+            if (latestItem) {
+                setFichaItem(prev => {
+                    if (!prev || prev.id !== latestItem.id) return prev;
+                    return JSON.stringify(prev) === JSON.stringify(latestItem) ? prev : latestItem;
+                });
+            }
+        }
+    }, [items, rules, fichaItem?.id, fichaItem?.rule, fichaItem?.ruleId]);
 
     // ── Keyboard Shortcuts (Desktop) ──
     useEffect(() => {
@@ -316,6 +492,7 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
         setScreen('calendar');
         setMon(null);
         setNewClientName('');
+        broadcastSync('PlannerClient', 'INSERT', cl);
 
         await withSaving(async () => {
             const { error } = await supabase.from('PlannerClient').insert(cl);
@@ -326,6 +503,7 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
 
     const updateClientAvatar = async (clientId: string, avatarUrl: string) => {
         setClients(prev => prev.map(c => c.id === clientId ? { ...c, avatar: avatarUrl } : c));
+        broadcastSync('PlannerClient', 'UPDATE', { id: clientId, avatar: avatarUrl });
         await withSaving(async () => {
             await supabase.from('PlannerClient').update({ avatar: avatarUrl }).eq('id', clientId);
             showToast('Logo del cliente actualizado');
@@ -334,6 +512,7 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
 
     const updateClient = async (clientId: string, patch: Partial<PlannerClient>) => {
         setClients(prev => prev.map(c => c.id === clientId ? { ...c, ...patch } : c));
+        broadcastSync('PlannerClient', 'UPDATE', { id: clientId, ...patch });
         await withSaving(async () => {
             const { error } = await supabase.from('PlannerClient').update(patch).eq('id', clientId);
             if (error) showToast('Error al actualizar cliente: ' + error.message);
@@ -350,6 +529,7 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
         setRules(prev => prev.filter(r => r.client_id !== id));
         setTasks(prev => prev.filter(t => t.client_id !== id));
         setMilestones(prev => prev.filter(ms => ms.client_id !== id));
+        broadcastSync('PlannerClient', 'DELETE', { id });
 
         setCurClient(null);
         setScreen('home');
@@ -379,6 +559,7 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
                 id, client_id: targetClient, date, freq, fmt, title, status: 'Idea', note: '', platforms: []
             };
             setRules(prev => [...prev, rule]);
+            broadcastSync('PlannerRule', 'INSERT', rule);
             await withSaving(async () => {
                 const { error } = await supabase.from('PlannerRule').insert(rule);
                 if (error) showToast('Error: ' + error.message);
@@ -388,6 +569,7 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
                 id, client_id: targetClient, date, fmt, title, status: 'Idea', note: '', canva_link: '', platforms: []
             };
             setItems(prev => [...prev, item]);
+            broadcastSync('PlannerItem', 'INSERT', item);
             await withSaving(async () => {
                 const { error } = await supabase.from('PlannerItem').insert(item);
                 if (error) showToast('Error: ' + error.message);
@@ -402,12 +584,14 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
             if (!realRule) return;
             setRules(prev => prev.map(r => r.id === realRule.id ? { ...r, ...cleanPatch } : r));
             setFichaItem(prev => prev ? { ...prev, ...cleanPatch } : prev);
+            broadcastSync('PlannerRule', 'UPDATE', { id: realRule.id, ...cleanPatch });
             await withSaving(async () => {
                 await supabase.from('PlannerRule').update(cleanPatch).eq('id', realRule.id);
             });
         } else {
             setItems(prev => prev.map(i => i.id === id ? { ...i, ...cleanPatch } : i));
             setFichaItem(prev => prev && prev.id === id ? { ...prev, ...cleanPatch } : prev);
+            broadcastSync('PlannerItem', 'UPDATE', { id, ...cleanPatch });
             await withSaving(async () => {
                 await supabase.from('PlannerItem').update(cleanPatch).eq('id', id);
             });
@@ -420,12 +604,14 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
             if (!realRule) return;
             setRules(prev => prev.filter(r => r.id !== realRule.id));
             setFichaItem(null);
+            broadcastSync('PlannerRule', 'DELETE', { id: realRule.id });
             await withSaving(async () => {
                 await supabase.from('PlannerRule').delete().eq('id', realRule.id);
             });
         } else {
             setItems(prev => prev.filter(i => i.id !== id));
             setFichaItem(null);
+            broadcastSync('PlannerItem', 'DELETE', { id });
             await withSaving(async () => {
                 await supabase.from('PlannerItem').delete().eq('id', id);
             });
@@ -441,6 +627,7 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
             id, client_id: curClient, month, text, prio, date, done: false, created_at: Date.now()
         };
         setTasks(prev => [...prev, task]);
+        broadcastSync('PlannerTask', 'INSERT', task);
         await withSaving(async () => {
             const { error } = await supabase.from('PlannerTask').insert(task);
             if (error) showToast('Error: ' + error.message);
@@ -449,6 +636,7 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
 
     const updateTask = async (id: string, patch: Partial<PlannerTask>) => {
         setTasks(prev => prev.map(t => t.id === id ? { ...t, ...patch } : t));
+        broadcastSync('PlannerTask', 'UPDATE', { id, ...patch });
         await withSaving(async () => {
             await supabase.from('PlannerTask').update(patch as any).eq('id', id);
         });
@@ -456,6 +644,7 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
 
     const deleteTask = async (id: string) => {
         setTasks(prev => prev.filter(t => t.id !== id));
+        broadcastSync('PlannerTask', 'DELETE', { id });
         await withSaving(async () => {
             await supabase.from('PlannerTask').delete().eq('id', id);
         });
@@ -467,6 +656,7 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
         const id = uid('ms');
         const ms: PlannerMilestone = { id, client_id: curClient, title, date, recurring, emoji };
         setMilestones(prev => [...prev, ms]);
+        broadcastSync('PlannerMilestone', 'INSERT', ms);
         await withSaving(async () => {
             const { error } = await supabase.from('PlannerMilestone').insert(ms);
             if (error) showToast('Error: ' + error.message);
@@ -475,6 +665,7 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
 
     const deleteMilestone = async (id: string) => {
         setMilestones(prev => prev.filter(ms => ms.id !== id));
+        broadcastSync('PlannerMilestone', 'DELETE', { id });
         await withSaving(async () => {
             await supabase.from('PlannerMilestone').delete().eq('id', id);
         });
@@ -491,6 +682,7 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
         const updated = [newLead, ...leads];
         setLeads(updated);
         localStorage.setItem('lumen_suite_leads', JSON.stringify(updated));
+        broadcastSync('PlannerLead', 'INSERT', newLead);
         showToast(`Prospecto "${newLead.name}" creado`);
 
         await withSaving(async () => {
@@ -502,6 +694,7 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
         const updated = leads.map(l => l.id === id ? { ...l, ...patch } : l);
         setLeads(updated);
         localStorage.setItem('lumen_suite_leads', JSON.stringify(updated));
+        broadcastSync('PlannerLead', 'UPDATE', { id, ...patch });
 
         await withSaving(async () => {
             await supabase.from('PlannerLead').update(patch).eq('id', id);
@@ -512,6 +705,7 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
         const updated = leads.filter(l => l.id !== id);
         setLeads(updated);
         localStorage.setItem('lumen_suite_leads', JSON.stringify(updated));
+        broadcastSync('PlannerLead', 'DELETE', { id });
 
         await withSaving(async () => {
             await supabase.from('PlannerLead').delete().eq('id', id);
@@ -543,12 +737,14 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
         } else {
             updated = [newMetric, ...metrics];
         }
+        const savedRecord = updated[existingIdx >= 0 ? existingIdx : 0];
         setMetrics(updated);
         localStorage.setItem('lumen_suite_metrics', JSON.stringify(updated));
+        broadcastSync('PlannerMetric', existingIdx >= 0 ? 'UPDATE' : 'INSERT', savedRecord);
         showToast(`Métricas de ${metricData.platform} guardadas`);
 
         await withSaving(async () => {
-            await supabase.from('PlannerMetric').upsert(updated[existingIdx >= 0 ? existingIdx : 0]);
+            await supabase.from('PlannerMetric').upsert(savedRecord);
         });
     };
 
@@ -858,8 +1054,33 @@ export function PlannerApp({ mode, clientId: fixedClientId }: PlannerAppProps) {
                         </div>
                     )}
 
-                    {/* Right Actions: Quick Search, Backup, Share */}
+                    {/* Right Actions: Live Sync, Quick Search, Share */}
                     <div className="flex items-center gap-2 shrink-0">
+                        {/* Live Sync Indicator */}
+                        <div
+                            title={realtimeConnected ? 'Sincronización en vivo activa' : 'Conectando sincronización en vivo...'}
+                            className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold transition-all ${
+                                savingCount > 0
+                                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                                    : realtimeConnected
+                                    ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-400'
+                                    : 'bg-white/5 border-white/10 text-white/40'
+                            }`}
+                        >
+                            <span
+                                className={`w-1.5 h-1.5 rounded-full ${
+                                    savingCount > 0
+                                        ? 'bg-amber-400 animate-ping'
+                                        : realtimeConnected
+                                        ? 'bg-emerald-400 animate-pulse'
+                                        : 'bg-white/30'
+                                }`}
+                            />
+                            <span className="hidden lg:inline">
+                                {savingCount > 0 ? 'Guardando...' : realtimeConnected ? 'En vivo' : 'Conectando'}
+                            </span>
+                        </div>
+
                         {/* Quick Search Button (Cmd+K) */}
                         <button
                             onClick={() => setSearchOpen(true)}
